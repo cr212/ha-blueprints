@@ -4,7 +4,9 @@ blueprint:
     Sets a TRV's valve opening degree by dividing Versatile Thermostat's raw
     requested valve opening percentage by the boiler's normalized power level
     (so the primary/highest-demand valve opens closer to 100% when the boiler
-    is modulated down).
+    is modulated down). The result is passed through a valve curve so that
+    rooms which are not driving the boiler are throttled hard enough when
+    another room raises the flow temperature.
   domain: automation
   input:
     vtherm_entity:
@@ -62,6 +64,21 @@ blueprint:
           min: 0.05
           max: 1.0
           step: 0.05
+    valve_curve_exponent:
+      name: Valve Curve Exponent
+      description: >
+        Shapes the demand/boiler ratio into a valve opening:
+        opening = 100 × min(demand ÷ boiler ratio, 1) ^ exponent.
+        The default of 2.6 compensates for radiator output rising with
+        (flow − room)^1.3 and for TRV valves passing roughly √opening of
+        their flow (1.3 × 2). Set to 1 for the original linear behaviour.
+      default: 2.6
+      selector:
+        number:
+          min: 1
+          max: 4
+          step: 0.1
+          mode: slider
     min_change_percent:
       name: Minimum Valve Change Deadband (%)
       description: Only move the valve if the new target differs by more than this percentage (endpoints 0% and 100% always apply).
@@ -93,7 +110,10 @@ blueprint:
       default: false
       selector:
         boolean:
-mode: single
+# queued/max 2: a change that arrives during the cooldown delay is kept and
+# re-evaluated (with fresh state) once the cooldown ends, instead of dropped.
+mode: queued
+max: 2
 max_exceeded: silent
 
 variables:
@@ -104,6 +124,7 @@ variables:
   boiler_sensor: !input boiler_power_entity
   max_power: !input max_boiler_power
   min_ratio: !input min_boiler_ratio
+  valve_curve: !input valve_curve_exponent
   min_delta: !input min_change_percent
   cooldown: !input cooldown_seconds
   noncondensing: !input non_condensing_mode
@@ -136,23 +157,28 @@ action:
       boiler_val: "{{ states(boiler_sensor) | float(0) }}"
       # Normalize boiler power to a 0.0 - 1.0 ratio and clamp at min_ratio
       boiler_ratio: "{{ [boiler_val / (max_power | float(100)), min_ratio | float(0.2)] | max }}"
-      # Divide VTherm demand by boiler ratio, clamp between 0 and 100, and round
-      # to integer.  If raw_demand is off but the boiler is not managing to
-      # condense, use the radiator as a heat dump if configured:      
+      # Divide VTherm demand by boiler ratio, cap at 1, apply the valve curve,
+      # then scale to 0-100 and round to integer.  If raw_demand is off but
+      # the boiler is not managing to condense, use the radiator as a heat
+      # dump if configured (opening to dump_pos, and holding dump_pos until
+      # the room reaches 18.5°C).  Only the dump position is ever held: a
+      # normal heating position is closed as soon as demand drops to zero.
       target_opening: >
+        {% set dump_pos = 50 %}
         {% set temp = state_attr(vtherm, 'current_temperature') | float(99) %}
         {% set dump_enabled = allow_heat_dump in [true, 'true', 'True', 'on', '1', 1] %}
         {% set held_pos = [[states(valve_open) | int(0), 0] | max, 100] | min %}
         {% if raw_demand | float(0) <= 1 %}
           {% if dump_enabled and is_state(noncondensing, 'on') and temp < 17.5 %}
-                50
-          {% elif dump_enabled and temp < 18.5 %}
-            {{ held_pos }}
+            {{ dump_pos }}
+          {% elif dump_enabled and temp < 18.5 and held_pos == dump_pos %}
+            {{ dump_pos }}
           {% else %}
             0
           {% endif %}
         {% else %}
-          {{ [[((raw_demand | float(0)) / (boiler_ratio | float(1))) | round(0) | int, 0] | max, 100] | min }}
+          {% set ratio = [(raw_demand | float(0)) / (100 * (boiler_ratio | float(1))), 1] | min %}
+          {{ [[(100 * ratio ** (valve_curve | float(2.6))) | round(0) | int, 0] | max, 100] | min }}
         {% endif %}
       current_opening: "{{ states(valve_open) | int(-1) }}"
       delta: "{{ (target_opening | int - current_opening | int) | abs }}"
