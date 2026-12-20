@@ -97,6 +97,54 @@ blueprint:
           min: 0
           max: 600
           unit_of_measurement: s
+    close_delay_seconds:
+      name: Close Delay (seconds)
+      description: >
+        When demand drops to zero, keep the valve open for up to this long so
+        the boiler's pump overrun can push its residual heat into this
+        radiator instead of against closed valves. The valve closes early as
+        soon as the boiler returns to standby (see Boiler Circulation Power
+        Sensor) or another room starts driving the boiler (see Heating Demand
+        Sensor). Opening is never delayed. 0 disables.
+      default: 300
+      selector:
+        number:
+          min: 0
+          max: 900
+          unit_of_measurement: s
+          step: 10
+          mode: slider
+    heating_demand_entity:
+      name: Heating Demand Sensor (Optional)
+      description: >
+        Sensor whose state is the entity_id of the thermostat currently
+        driving the boiler (or e.g. 'Idle'). While it names a different
+        thermostat, the close delay is skipped, so this radiator does not keep
+        taking heat that another room asked for. Leave empty to always delay.
+      default: sensor.heating_demand_master_data
+      selector:
+        entity:
+          domain: sensor
+    boiler_circulation_entity:
+      name: Boiler Circulation Power Sensor (Optional)
+      description: >
+        Boiler electrical power sensor (W). The close delay ends as soon as it
+        drops below the standby threshold, i.e. when the pump overrun has
+        finished. Leave empty to always wait the full close delay.
+      default: sensor.boiler_power
+      selector:
+        entity:
+          domain: sensor
+    boiler_standby_power:
+      name: Boiler Standby Power Threshold (W)
+      description: Power below which the boiler is considered to have stopped circulating.
+      default: 20
+      selector:
+        number:
+          min: 1
+          max: 200
+          unit_of_measurement: W
+          mode: box
     non_condensing_mode:
       name: Boiler is failing to condense
       description: Boiler return temperature - for modulating when idle to force condensing
@@ -127,6 +175,10 @@ variables:
   valve_curve: !input valve_curve_exponent
   min_delta: !input min_change_percent
   cooldown: !input cooldown_seconds
+  close_delay: !input close_delay_seconds
+  demand_sensor: !input heating_demand_entity
+  circulation_sensor: !input boiler_circulation_entity
+  standby_power: !input boiler_standby_power
   noncondensing: !input non_condensing_mode
   allow_heat_dump: !input enable_heat_dump
 trigger:
@@ -188,6 +240,40 @@ action:
           {{ (current_opening | int) != (target_opening | int)
              and ((delta | int) > (min_delta | int) or (target_opening | int) in [0, 100]) }}
     then:
+      # Delayed close: when demand has dropped to zero, hold the valve open
+      # through the boiler's pump overrun. The wait ends early when demand
+      # returns, another room takes over the boiler, or the boiler reaches
+      # standby. Opening (and partial closing) is never delayed.
+      - if:
+          - condition: template
+            value_template: >
+              {{ (target_opening | int) == 0 and (current_opening | int) > 0
+                 and (close_delay | int(0)) > 0 }}
+        then:
+          - wait_template: >
+              {% set v = state_attr(vtherm, 'valve_open_percent') %}
+              {% set demand = (v | float(0)) if v is number
+                 else (state_attr(vtherm, 'on_percent') | float(0)) * 100 %}
+              {% set driver = states(demand_sensor) if demand_sensor else '' %}
+              {{ demand > 1
+                 or (driver.startswith('climate.') and driver != vtherm)
+                 or (circulation_sensor != '' and has_value(circulation_sensor)
+                     and (states(circulation_sensor) | float(999)) < (standby_power | float(20))) }}
+            timeout:
+              seconds: "{{ close_delay | int(0) }}"
+            continue_on_timeout: true
+          # Demand came back during the wait: leave the valve as it is and end
+          # this run. The queued run (triggered by that change) re-evaluates
+          # with fresh state and opens it straight away.
+          - if:
+              - condition: template
+                value_template: >
+                  {% set v = state_attr(vtherm, 'valve_open_percent') %}
+                  {% set demand = (v | float(0)) if v is number
+                     else (state_attr(vtherm, 'on_percent') | float(0)) * 100 %}
+                  {{ demand > 1 }}
+            then:
+              - stop: Demand returned during close delay
       - service: number.set_value
         target:
           entity_id: "{{ valve_open }}"
